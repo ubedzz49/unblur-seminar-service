@@ -1,10 +1,11 @@
-import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { InMemorySeminarsRepository, SeminarsRepository, DuplicateRegistrationError } from "./seminars/repository.js";
 import { UserClient, FakeUserClient } from "./users/client.js";
 import { PaymentClient, FakePaymentClient } from "./payments/client.js";
 import { MeetingClient, FakeMeetingClient } from "./meetings/client.js";
 import { NotificationClient, FakeNotificationClient } from "./notifications/client.js";
 import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
+import { logger } from "./logger.js";
 
 interface CreateSeminarBody {
   title?: string;
@@ -35,9 +36,11 @@ export function buildApp(
   aiNotesClient: AiNotesClient = new FakeAiNotesClient(),
   internalServiceToken: string | undefined = process.env.INTERNAL_SERVICE_TOKEN,
 ): FastifyInstance {
-  const app = Fastify({
-    logger: process.env.NODE_ENV === "test" ? false : { level: process.env.LOG_LEVEL ?? "info" },
-  });
+  const app = Fastify(
+    process.env.NODE_ENV === "test"
+      ? { logger: false }
+      : { loggerInstance: logger as unknown as FastifyBaseLogger },
+  );
 
   // same empty-body-with-json-content-type fix every other service in this project needs
   app.addContentTypeParser("application/json", { parseAs: "string" }, (_request, body, done) => {
@@ -60,6 +63,25 @@ export function buildApp(
     if (!token || token !== internalServiceToken) {
       return reply.code(401).send({ error: "invalid internal service token" });
     }
+  });
+
+  const VALID_LOG_LEVELS = ["info", "debug", "error"];
+
+  // runtime-mutable logging verbosity, no redeploy needed -- see src/logger.ts for the custom
+  // info<debug<error severity ordering this project uses (not pino's default trace<debug<info<
+  // warn<error<fatal). Gated the same as every other /internal/ route.
+  app.get("/internal/log-level", async (_request, reply) => {
+    return reply.send({ level: logger.level });
+  });
+
+  app.post<{ Body: { level?: string } }>("/internal/log-level", async (request, reply) => {
+    const { level } = request.body ?? {};
+    if (typeof level !== "string" || !VALID_LOG_LEVELS.includes(level)) {
+      return reply.code(400).send({ error: `level must be one of ${VALID_LOG_LEVELS.join(", ")}` });
+    }
+    logger.level = level;
+    request.log.info({ level }, "log level changed at runtime");
+    return reply.send({ level: logger.level });
   });
 
   app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
