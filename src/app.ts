@@ -1,0 +1,285 @@
+import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { InMemorySeminarsRepository, SeminarsRepository, DuplicateRegistrationError } from "./seminars/repository.js";
+import { UserClient, FakeUserClient } from "./users/client.js";
+import { PaymentClient, FakePaymentClient } from "./payments/client.js";
+import { MeetingClient, FakeMeetingClient } from "./meetings/client.js";
+import { NotificationClient, FakeNotificationClient } from "./notifications/client.js";
+import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
+
+interface CreateSeminarBody {
+  title?: string;
+  description?: string;
+  expertiseTypeId?: string;
+  expertiseLevelId?: string;
+  topics?: unknown[];
+  scheduledAt?: string;
+  durationMins?: number;
+  entryFeeCents?: number;
+}
+
+interface UpdateSeminarBody {
+  title?: string;
+  description?: string;
+  scheduledAt?: string;
+  durationMins?: number;
+  entryFeeCents?: number;
+  status?: "cancelled";
+}
+
+export function buildApp(
+  seminarsRepository: SeminarsRepository = new InMemorySeminarsRepository(),
+  userClient: UserClient = new FakeUserClient(),
+  paymentClient: PaymentClient = new FakePaymentClient(),
+  meetingClient: MeetingClient = new FakeMeetingClient(),
+  notificationClient: NotificationClient = new FakeNotificationClient(),
+  aiNotesClient: AiNotesClient = new FakeAiNotesClient(),
+  internalServiceToken: string | undefined = process.env.INTERNAL_SERVICE_TOKEN,
+): FastifyInstance {
+  const app = Fastify({
+    logger: process.env.NODE_ENV === "test" ? false : { level: process.env.LOG_LEVEL ?? "info" },
+  });
+
+  // same empty-body-with-json-content-type fix every other service in this project needs
+  app.addContentTypeParser("application/json", { parseAs: "string" }, (_request, body, done) => {
+    if (body === "") {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(body as string));
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  });
+
+  app.get("/healthz", async () => ({ status: "ok" }));
+
+  app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!request.url.startsWith("/internal/")) return;
+    const token = request.headers["x-internal-service-token"];
+    if (!token || token !== internalServiceToken) {
+      return reply.code(401).send({ error: "invalid internal service token" });
+    }
+  });
+
+  app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (request.url.startsWith("/internal/") || request.url === "/healthz") return;
+    const userId = request.headers["x-user-id"];
+    if (!userId) {
+      return reply.code(401).send({ error: "missing X-User-Id header" });
+    }
+  });
+
+  function requireAdminRole(request: FastifyRequest, reply: FastifyReply): boolean {
+    if (request.headers["x-user-role"] !== "admin") {
+      reply.code(403).send({ error: "admin access required" });
+      return false;
+    }
+    return true;
+  }
+
+  app.get("/seminars/eligibility", async (request) => {
+    const userId = request.headers["x-user-id"] as string;
+    const eligibility = await userClient.getEligibility(userId);
+    return eligibility;
+  });
+
+  app.post<{ Body: CreateSeminarBody }>("/seminars", async (request, reply) => {
+    const hostUserId = request.headers["x-user-id"] as string;
+    const b = request.body ?? {};
+
+    if (typeof b.title !== "string" || b.title.trim().length === 0) {
+      return reply.code(400).send({ error: "title is required" });
+    }
+    if (typeof b.scheduledAt !== "string" || Number.isNaN(new Date(b.scheduledAt).getTime())) {
+      return reply.code(400).send({ error: "scheduledAt must be a valid date string" });
+    }
+    if (typeof b.durationMins !== "number" || b.durationMins <= 0) {
+      return reply.code(400).send({ error: "durationMins must be a positive number" });
+    }
+    if (typeof b.entryFeeCents !== "number" || b.entryFeeCents < 0) {
+      return reply.code(400).send({ error: "entryFeeCents must be a non-negative number" });
+    }
+
+    const eligibility = await userClient.getEligibility(hostUserId);
+    if (!eligibility.canHostSeminar) {
+      return reply.code(403).send({ error: "not eligible to host a seminar (300+ minutes resolved, 3.5+ avg rating required)" });
+    }
+
+    const seminar = await seminarsRepository.create({
+      hostUserId,
+      title: b.title.trim(),
+      description: b.description ?? null,
+      expertiseTypeId: b.expertiseTypeId ?? null,
+      expertiseLevelId: b.expertiseLevelId ?? null,
+      topics: b.topics ?? [],
+      scheduledAt: b.scheduledAt,
+      durationMins: b.durationMins,
+      entryFeeCents: b.entryFeeCents,
+    });
+
+    request.log.info({ seminarId: seminar.id, hostUserId }, "seminar created");
+    return reply.code(201).send(seminar);
+  });
+
+  app.get<{ Querystring: { upcoming?: string; hostUserId?: string } }>("/seminars", async (request) => {
+    const { upcoming, hostUserId } = request.query ?? {};
+    return seminarsRepository.list({ upcoming: upcoming === "true", hostUserId });
+  });
+
+  app.get<{ Params: { id: string } }>("/seminars/:id", async (request, reply) => {
+    const seminar = await seminarsRepository.findById(request.params.id);
+    if (!seminar) return reply.code(404).send({ error: "seminar not found" });
+    return seminar;
+  });
+
+  app.patch<{ Params: { id: string }; Body: UpdateSeminarBody }>("/seminars/:id", async (request, reply) => {
+    const userId = request.headers["x-user-id"] as string;
+    const seminar = await seminarsRepository.findById(request.params.id);
+    if (!seminar) return reply.code(404).send({ error: "seminar not found" });
+    if (seminar.hostUserId !== userId) return reply.code(403).send({ error: "only the host can update this seminar" });
+
+    const cancelling = request.body?.status === "cancelled";
+    if (cancelling && seminar.status !== "cancelled") {
+      const registrations = await seminarsRepository.listRegistrations(seminar.id);
+      for (const reg of registrations) {
+        if (reg.paymentId) {
+          try {
+            await paymentClient.refundPayment(reg.paymentId);
+          } catch (err) {
+            request.log.error({ err, registrationId: reg.id }, "failed to refund registration on cancel");
+          }
+        }
+      }
+    }
+
+    const updated = await seminarsRepository.update(request.params.id, request.body ?? {});
+    return updated;
+  });
+
+  app.post<{ Params: { id: string } }>("/seminars/:id/register", async (request, reply) => {
+    const userId = request.headers["x-user-id"] as string;
+    const seminar = await seminarsRepository.findById(request.params.id);
+    if (!seminar) return reply.code(404).send({ error: "seminar not found" });
+    if (seminar.status !== "scheduled") return reply.code(409).send({ error: "seminar is not open for registration" });
+    if (seminar.hostUserId === userId) return reply.code(400).send({ error: "host cannot register for their own seminar" });
+
+    let registration;
+    try {
+      registration = await seminarsRepository.createRegistration(seminar.id, userId);
+    } catch (err) {
+      if (err instanceof DuplicateRegistrationError) {
+        const existing = await seminarsRepository.getRegistration(seminar.id, userId);
+        return reply.code(200).send(existing);
+      }
+      throw err;
+    }
+
+    if (seminar.entryFeeCents > 0) {
+      const { paymentId } = await paymentClient.collectPayment({
+        userId,
+        amountCents: seminar.entryFeeCents,
+        type: "seminar_entry",
+        referenceType: "seminar_registration",
+        referenceId: registration.id,
+        recipientUserId: seminar.hostUserId,
+      });
+      await seminarsRepository.attachPayment(registration.id, paymentId);
+      registration = { ...registration, paymentId };
+    }
+
+    await notificationClient.notify({
+      userId: seminar.hostUserId,
+      type: "seminar_registration_received",
+      referenceType: "seminar",
+      referenceId: seminar.id,
+      title: "New registration for your seminar",
+    });
+
+    request.log.info({ seminarId: seminar.id, userId }, "seminar registration created");
+    return reply.code(201).send(registration);
+  });
+
+  app.get<{ Params: { id: string } }>("/seminars/:id/join-url", async (request, reply) => {
+    const userId = request.headers["x-user-id"] as string;
+    const seminar = await seminarsRepository.findById(request.params.id);
+    if (!seminar) return reply.code(404).send({ error: "seminar not found" });
+
+    const isHost = seminar.hostUserId === userId;
+    if (!isHost) {
+      const registration = await seminarsRepository.getRegistration(seminar.id, userId);
+      if (!registration) return reply.code(403).send({ error: "must be registered to get the join link" });
+    }
+
+    if (!seminar.joinUrl) {
+      const room = await meetingClient.createRoom(seminar.id, seminar.durationMins);
+      await seminarsRepository.setJoinUrl(seminar.id, room.joinUrl, room.providerRoomId);
+      return reply.send({ joinUrl: room.joinUrl });
+    }
+    return reply.send({ joinUrl: seminar.joinUrl });
+  });
+
+  // called once the seminar's slot has passed -- marks completed, ends the room, and triggers
+  // AI notes for the host + every registrant with the toggle enabled. Exposed as an internal
+  // route (rather than a public one) since nothing about "is this seminar over" needs a caller
+  // identity -- an ops/cron/admin trigger is enough, same tier as recording-service's sweep.
+  app.post<{ Params: { id: string } }>("/internal/seminars/:id/complete", async (request, reply) => {
+    const seminar = await seminarsRepository.findById(request.params.id);
+    if (!seminar) return reply.code(404).send({ error: "seminar not found" });
+    if (seminar.status === "completed" || seminar.status === "cancelled") {
+      return reply.send(seminar);
+    }
+
+    if (seminar.providerRoomId) {
+      await meetingClient.endRoom(seminar.providerRoomId);
+    }
+    const updated = await seminarsRepository.update(seminar.id, { status: "completed" });
+
+    const registrations = await seminarsRepository.listRegistrations(seminar.id);
+    const participantUserIds = [seminar.hostUserId, ...registrations.map((r) => r.userId)];
+    const enabledUserIds = await userClient.getAiNotesEnabledUserIds(participantUserIds);
+    if (enabledUserIds.length > 0) {
+      await aiNotesClient.trigger({
+        referenceType: "seminar",
+        referenceId: seminar.id,
+        participantUserIds: enabledUserIds,
+        providerRoomId: seminar.providerRoomId ?? undefined,
+      });
+    }
+
+    request.log.info({ seminarId: seminar.id }, "seminar completed");
+    return reply.send(updated);
+  });
+
+  app.get("/admin/seminars", async (request, reply) => {
+    if (!requireAdminRole(request, reply)) return;
+    return seminarsRepository.list({});
+  });
+
+  // refunds every registrant plus marks cancelled -- the admin-side fan-out the version plan
+  // calls out as missing for any reference type today
+  app.post<{ Params: { id: string } }>("/admin/seminars/:id/cancel", async (request, reply) => {
+    if (!requireAdminRole(request, reply)) return;
+
+    const seminar = await seminarsRepository.findById(request.params.id);
+    if (!seminar) return reply.code(404).send({ error: "seminar not found" });
+    if (seminar.status === "cancelled") return reply.send(seminar);
+
+    const registrations = await seminarsRepository.listRegistrations(seminar.id);
+    for (const reg of registrations) {
+      if (reg.paymentId) {
+        try {
+          await paymentClient.refundPayment(reg.paymentId);
+        } catch (err) {
+          request.log.error({ err, registrationId: reg.id }, "admin cancel: failed to refund registration");
+        }
+      }
+    }
+
+    const updated = await seminarsRepository.update(seminar.id, { status: "cancelled" });
+    request.log.info({ seminarId: seminar.id, refunded: registrations.length }, "seminar cancelled by admin");
+    return reply.send(updated);
+  });
+
+  return app;
+}
