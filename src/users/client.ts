@@ -19,16 +19,18 @@ export class HttpUserClient implements UserClient {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const url = new URL("/users/me/stats", this.baseUrl);
+      // GET /users/me/stats requires the caller's own JWT, which this service never sees (the
+      // gateway only forwards X-User-Id) -- uses the internal-token eligibility lookup added
+      // specifically for Seminar/GD Service instead.
+      const url = new URL(`/internal/users/${userId}/eligibility`, this.baseUrl);
       const res = await fetch(url, {
-        headers: { "x-user-id": userId },
+        headers: { "X-Internal-Service-Token": this.internalToken },
         signal: controller.signal,
       });
       if (!res.ok) {
-        throw new Error(`user service returned ${res.status} fetching stats`);
+        throw new Error(`user service returned ${res.status} fetching eligibility`);
       }
-      const body = (await res.json()) as { eligibility: Eligibility };
-      return body.eligibility;
+      return (await res.json()) as Eligibility;
     } finally {
       clearTimeout(timeout);
     }
