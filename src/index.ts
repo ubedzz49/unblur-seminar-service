@@ -7,6 +7,7 @@ import { HttpPaymentClient } from "./payments/client.js";
 import { HttpMeetingClient } from "./meetings/client.js";
 import { HttpNotificationClient } from "./notifications/client.js";
 import { HttpAiNotesClient } from "./ainotes/client.js";
+import { HttpAuditLogClient } from "./admin/audit-log-client.js";
 import { logger } from "./logger.js";
 
 const port = Number(process.env.PORT ?? 3011);
@@ -29,6 +30,7 @@ runMigrations(dbPool)
       new HttpNotificationClient(),
       new HttpAiNotesClient(),
       process.env.INTERNAL_SERVICE_TOKEN,
+      new HttpAuditLogClient(),
     );
     return app.listen({ port, host: "0.0.0.0" }).then(() => app.log.info({ port }, "seminar-service listening"));
   })
