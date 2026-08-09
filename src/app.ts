@@ -87,7 +87,7 @@ export function buildApp(
   });
 
   app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
-    if (request.url.startsWith("/internal/") || request.url === "/healthz") return;
+    if (request.url.startsWith("/internal/") || request.url.split("?")[0] === "/healthz") return;
     const userId = request.headers["x-user-id"];
     if (!userId) {
       return reply.code(401).send({ error: "missing X-User-Id header" });
