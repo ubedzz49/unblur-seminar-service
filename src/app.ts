@@ -164,9 +164,12 @@ export function buildApp(
   });
 
   app.get<{ Params: { id: string } }>("/seminars/:id", async (request, reply) => {
+    const userId = request.headers["x-user-id"] as string | undefined;
     const seminar = await seminarsRepository.findById(request.params.id);
     if (!seminar) return reply.code(404).send({ error: "seminar not found" });
-    return toPublicSeminar(seminar);
+    // so the page shows "You're registered" after a reload, not the register button again
+    const registration = userId ? await seminarsRepository.getRegistration(seminar.id, userId) : null;
+    return { ...toPublicSeminar(seminar), viewerRegistered: registration !== null };
   });
 
   app.patch<{ Params: { id: string }; Body: UpdateSeminarBody }>("/seminars/:id", async (request, reply) => {

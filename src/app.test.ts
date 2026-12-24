@@ -110,6 +110,20 @@ describe("POST /seminars/:id/register", () => {
   });
 });
 
+describe("GET /seminars/:id", () => {
+  it("tells the caller whether they are registered", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("host-1", { canHostSeminar: true });
+    const seminarId = (await createSeminar(app, "host-1")).json().id;
+    await app.inject({ method: "POST", url: `/seminars/${seminarId}/register`, headers: { "x-user-id": "attendee-1" } });
+
+    const mine = await app.inject({ method: "GET", url: `/seminars/${seminarId}`, headers: { "x-user-id": "attendee-1" } });
+    const other = await app.inject({ method: "GET", url: `/seminars/${seminarId}`, headers: { "x-user-id": "someone-else" } });
+    expect(mine.json().viewerRegistered).toBe(true);
+    expect(other.json().viewerRegistered).toBe(false);
+  });
+});
+
 describe("GET /seminars/:id/join-url", () => {
   it("403s for a non-registered, non-host user", async () => {
     const { app, userClient } = build();
