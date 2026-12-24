@@ -94,7 +94,13 @@ export class InMemorySeminarsRepository implements SeminarsRepository {
   async list(query: ListSeminarsQuery): Promise<Seminar[]> {
     let all = Array.from(this.seminars.values());
     if (query.hostUserId) all = all.filter((s) => s.hostUserId === query.hostUserId);
-    if (query.upcoming) all = all.filter((s) => new Date(s.scheduledAt).getTime() >= Date.now());
+    if (query.upcoming) {
+      all = all.filter(
+        (s) =>
+          (s.status === "scheduled" || s.status === "live") &&
+          new Date(s.scheduledAt).getTime() + s.durationMins * 60_000 > Date.now(),
+      );
+    }
     return all.sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
   }
 
