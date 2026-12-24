@@ -1,5 +1,5 @@
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { InMemorySeminarsRepository, SeminarsRepository, DuplicateRegistrationError } from "./seminars/repository.js";
+import { InMemorySeminarsRepository, Seminar, SeminarsRepository, DuplicateRegistrationError } from "./seminars/repository.js";
 import { UserClient, FakeUserClient } from "./users/client.js";
 import { PaymentClient, FakePaymentClient } from "./payments/client.js";
 import { MeetingClient, FakeMeetingClient } from "./meetings/client.js";
@@ -7,6 +7,14 @@ import { NotificationClient, FakeNotificationClient } from "./notifications/clie
 import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
 import { AuditLogClient, FakeAuditLogClient } from "./admin/audit-log-client.js";
 import { logger } from "./logger.js";
+
+// The stored room link opens the room for whoever holds it (with LiveKit it carries a guest
+// token), so user-facing reads never include it: attendees get their own link from join-url,
+// which checks registration first. hasRoom tells the UI whether a room exists yet.
+export function toPublicSeminar(seminar: Seminar): Omit<Seminar, "joinUrl" | "providerRoomId"> & { hasRoom: boolean } {
+  const { joinUrl, providerRoomId: _providerRoomId, ...rest } = seminar;
+  return { ...rest, hasRoom: joinUrl !== null };
+}
 
 // how long after the scheduled end a personal join link still works
 const JOIN_GRACE_MINS = 30;
@@ -152,13 +160,13 @@ export function buildApp(
 
   app.get<{ Querystring: { upcoming?: string; hostUserId?: string } }>("/seminars", async (request) => {
     const { upcoming, hostUserId } = request.query ?? {};
-    return seminarsRepository.list({ upcoming: upcoming === "true", hostUserId });
+    return (await seminarsRepository.list({ upcoming: upcoming === "true", hostUserId })).map(toPublicSeminar);
   });
 
   app.get<{ Params: { id: string } }>("/seminars/:id", async (request, reply) => {
     const seminar = await seminarsRepository.findById(request.params.id);
     if (!seminar) return reply.code(404).send({ error: "seminar not found" });
-    return seminar;
+    return toPublicSeminar(seminar);
   });
 
   app.patch<{ Params: { id: string }; Body: UpdateSeminarBody }>("/seminars/:id", async (request, reply) => {
@@ -182,7 +190,7 @@ export function buildApp(
     }
 
     const updated = await seminarsRepository.update(request.params.id, request.body ?? {});
-    return updated;
+    return updated ? toPublicSeminar(updated) : updated;
   });
 
   app.post<{ Params: { id: string } }>("/seminars/:id/register", async (request, reply) => {
