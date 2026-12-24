@@ -150,6 +150,22 @@ describe("GET /seminars/:id/join-url", () => {
     ]);
   });
 
+  it("never puts the room link in the seminar list or detail, only whether a room exists", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("host-1", { canHostSeminar: true });
+    const seminarId = (await createSeminar(app, "host-1")).json().id;
+    await app.inject({ method: "GET", url: `/seminars/${seminarId}/join-url`, headers: { "x-user-id": "host-1" } });
+
+    const detail = await app.inject({ method: "GET", url: `/seminars/${seminarId}`, headers: { "x-user-id": "stranger" } });
+    const list = await app.inject({ method: "GET", url: "/seminars?upcoming=true", headers: { "x-user-id": "stranger" } });
+
+    for (const body of [detail.json(), list.json()[0]]) {
+      expect(body).not.toHaveProperty("joinUrl");
+      expect(body).not.toHaveProperty("providerRoomId");
+      expect(body.hasRoom).toBe(true);
+    }
+  });
+
   it("falls back to the shared link when a personal one can't be minted", async () => {
     const { app, userClient, meetingClient } = build();
     userClient.eligibilityByUser.set("host-1", { canHostSeminar: true });
