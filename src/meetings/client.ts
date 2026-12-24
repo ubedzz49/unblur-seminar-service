@@ -7,6 +7,9 @@ export interface RoomInfo {
 export interface MeetingClient {
   createRoom(referenceId: string, durationMins: number): Promise<RoomInfo>;
   endRoom(providerRoomId: string): Promise<void>;
+  // a join link for one user, so every attendee has their own identity in the room (LiveKit
+  // drops an earlier connection that reuses an identity, and attendance is per identity)
+  mintJoinToken(providerRoomId: string, joinUrl: string, userId: string, expiresAt: string): Promise<string>;
 }
 
 const REQUEST_TIMEOUT_MS = 2000;
@@ -56,6 +59,24 @@ export class HttpMeetingClient implements MeetingClient {
       clearTimeout(timeout);
     }
   }
+
+  async mintJoinToken(providerRoomId: string, joinUrl: string, userId: string, expiresAt: string): Promise<string> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const url = new URL(`/internal/rooms/${providerRoomId}/tokens`, this.baseUrl);
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Internal-Service-Token": this.internalToken },
+        body: JSON.stringify({ userId, joinUrl, expiresAt }),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`meeting service returned ${res.status} minting join token`);
+      return ((await res.json()) as { joinUrl: string }).joinUrl;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 }
 
 // test-only
@@ -73,6 +94,15 @@ export class FakeMeetingClient implements MeetingClient {
   async endRoom(providerRoomId: string): Promise<void> {
     this.endCalls.push(providerRoomId);
   }
+
+  public mintCalls: { providerRoomId: string; userId: string }[] = [];
+  public failMint = false;
+
+  async mintJoinToken(providerRoomId: string, joinUrl: string, userId: string): Promise<string> {
+    if (this.failMint) throw new Error("meeting service unreachable");
+    this.mintCalls.push({ providerRoomId, userId });
+    return `${joinUrl}?t=fake-token-${userId}`;
+  }
 }
 
 // test-only
@@ -81,4 +111,7 @@ export class ThrowingCreateMeetingClient implements MeetingClient {
     throw new Error("meeting service unreachable");
   }
   async endRoom(): Promise<void> {}
+  async mintJoinToken(_providerRoomId: string, joinUrl: string): Promise<string> {
+    return joinUrl;
+  }
 }
