@@ -132,6 +132,34 @@ describe("GET /seminars/:id/join-url", () => {
     expect(res.json().joinUrl).toContain("fake-room");
     expect(meetingClient.createCalls).toHaveLength(1);
   });
+
+  it("gives each caller their own link to the one room", async () => {
+    const { app, userClient, meetingClient } = build();
+    userClient.eligibilityByUser.set("host-1", { canHostSeminar: true });
+    const seminarId = (await createSeminar(app, "host-1")).json().id;
+
+    const first = await app.inject({ method: "GET", url: `/seminars/${seminarId}/join-url`, headers: { "x-user-id": "host-1" } });
+    const again = await app.inject({ method: "GET", url: `/seminars/${seminarId}/join-url`, headers: { "x-user-id": "host-1" } });
+
+    expect(first.json().joinUrl).toContain("fake-token-host-1");
+    expect(again.json().joinUrl).toBe(first.json().joinUrl);
+    expect(meetingClient.createCalls).toHaveLength(1);
+    expect(meetingClient.mintCalls).toEqual([
+      { providerRoomId: "fake-room-1", userId: "host-1" },
+      { providerRoomId: "fake-room-1", userId: "host-1" },
+    ]);
+  });
+
+  it("falls back to the shared link when a personal one can't be minted", async () => {
+    const { app, userClient, meetingClient } = build();
+    userClient.eligibilityByUser.set("host-1", { canHostSeminar: true });
+    const seminarId = (await createSeminar(app, "host-1")).json().id;
+    meetingClient.failMint = true;
+
+    const res = await app.inject({ method: "GET", url: `/seminars/${seminarId}/join-url`, headers: { "x-user-id": "host-1" } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().joinUrl).toBe("https://meet.fake/fake-room-1");
+  });
 });
 
 describe("POST /internal/seminars/:id/complete", () => {

@@ -8,6 +8,9 @@ import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
 import { AuditLogClient, FakeAuditLogClient } from "./admin/audit-log-client.js";
 import { logger } from "./logger.js";
 
+// how long after the scheduled end a personal join link still works
+const JOIN_GRACE_MINS = 30;
+
 interface CreateSeminarBody {
   title?: string;
   description?: string;
@@ -236,12 +239,26 @@ export function buildApp(
       if (!registration) return reply.code(403).send({ error: "must be registered to get the join link" });
     }
 
-    if (!seminar.joinUrl) {
+    let joinUrl = seminar.joinUrl;
+    let providerRoomId = seminar.providerRoomId;
+    if (!joinUrl) {
       const room = await meetingClient.createRoom(seminar.id, seminar.durationMins);
       await seminarsRepository.setJoinUrl(seminar.id, room.joinUrl, room.providerRoomId);
-      return reply.send({ joinUrl: room.joinUrl });
+      joinUrl = room.joinUrl;
+      providerRoomId = room.providerRoomId;
     }
-    return reply.send({ joinUrl: seminar.joinUrl });
+    if (!providerRoomId) return reply.send({ joinUrl });
+
+    // each caller gets their own link; the shared one is only a fallback if minting fails
+    const expiresAt = new Date(
+      new Date(seminar.scheduledAt).getTime() + (seminar.durationMins + JOIN_GRACE_MINS) * 60_000,
+    ).toISOString();
+    try {
+      return reply.send({ joinUrl: await meetingClient.mintJoinToken(providerRoomId, joinUrl, userId, expiresAt) });
+    } catch (err) {
+      request.log.warn({ seminarId: seminar.id, err }, "minting a personal join link failed, sending the shared one");
+      return reply.send({ joinUrl });
+    }
   });
 
   // called once the seminar's slot has passed -- marks completed, ends the room, and triggers
