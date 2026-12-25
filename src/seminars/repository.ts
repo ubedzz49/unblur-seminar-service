@@ -55,6 +55,15 @@ export interface SeminarsRepository {
   attachPayment(registrationId: string, paymentId: string): Promise<void>;
   getRegistration(seminarId: string, userId: string): Promise<Registration | null>;
   listRegistrations(seminarId: string): Promise<Registration[]>;
+  markAttended(seminarId: string, userId: string): Promise<void>;
+
+  // lifecycle sweep
+  listDueToStart(now: Date): Promise<Seminar[]>;
+  listDueToFinish(now: Date): Promise<Seminar[]>;
+}
+
+export function seminarEndsAt(s: Pick<Seminar, "scheduledAt" | "durationMins">): number {
+  return new Date(s.scheduledAt).getTime() + s.durationMins * 60_000;
 }
 
 // test-only
@@ -150,5 +159,23 @@ export class InMemorySeminarsRepository implements SeminarsRepository {
 
   async listRegistrations(seminarId: string): Promise<Registration[]> {
     return Array.from(this.registrations.values()).filter((r) => r.seminarId === seminarId);
+  }
+
+  async markAttended(seminarId: string, userId: string): Promise<void> {
+    const key = `${seminarId}:${userId}`;
+    const reg = this.registrations.get(key);
+    if (reg) this.registrations.set(key, { ...reg, status: "attended" });
+  }
+
+  async listDueToStart(now: Date): Promise<Seminar[]> {
+    return Array.from(this.seminars.values()).filter(
+      (s) => s.status === "scheduled" && new Date(s.scheduledAt).getTime() <= now.getTime() && seminarEndsAt(s) > now.getTime(),
+    );
+  }
+
+  async listDueToFinish(now: Date): Promise<Seminar[]> {
+    return Array.from(this.seminars.values()).filter(
+      (s) => (s.status === "scheduled" || s.status === "live") && seminarEndsAt(s) <= now.getTime(),
+    );
   }
 }

@@ -7,6 +7,7 @@ import { NotificationClient, FakeNotificationClient } from "./notifications/clie
 import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
 import { AuditLogClient, FakeAuditLogClient } from "./admin/audit-log-client.js";
 import { logger } from "./logger.js";
+import { clock } from "./clock.js";
 
 // The stored room link opens the room for whoever holds it (with LiveKit it carries a guest
 // token), so user-facing reads never include it: attendees get their own link from join-url,
@@ -248,6 +249,10 @@ export function buildApp(
     if (!isHost) {
       const registration = await seminarsRepository.getRegistration(seminar.id, userId);
       if (!registration) return reply.code(403).send({ error: "must be registered to get the join link" });
+      // getting the link once the seminar has started is our signal they turned up
+      if (seminar.status === "live" && registration.status !== "attended") {
+        await seminarsRepository.markAttended(seminar.id, userId);
+      }
     }
 
     let joinUrl = seminar.joinUrl;
@@ -272,23 +277,25 @@ export function buildApp(
     }
   });
 
-  // called once the seminar's slot has passed -- marks completed, ends the room, and triggers
-  // AI notes for the host + every registrant with the toggle enabled. Exposed as an internal
-  // route (rather than a public one) since nothing about "is this seminar over" needs a caller
-  // identity -- an ops/cron/admin trigger is enough, same tier as recording-service's sweep.
-  app.post<{ Params: { id: string } }>("/internal/seminars/:id/complete", async (request, reply) => {
-    const seminar = await seminarsRepository.findById(request.params.id);
-    if (!seminar) return reply.code(404).send({ error: "seminar not found" });
-    if (seminar.status === "completed" || seminar.status === "cancelled") {
-      return reply.send(seminar);
-    }
+  // Marks a seminar completed: ends the room, credits registrants who joined with listening time,
+  // and triggers AI notes for the host and registrants who have them on.
+  async function completeSeminar(seminar: Seminar): Promise<Seminar | null> {
+    if (seminar.status === "completed" || seminar.status === "cancelled") return seminar;
 
     if (seminar.providerRoomId) {
-      await meetingClient.endRoom(seminar.providerRoomId);
+      try {
+        await meetingClient.endRoom(seminar.providerRoomId);
+      } catch (err) {
+        app.log.warn({ seminarId: seminar.id, err }, "couldn't end the seminar room, completing anyway");
+      }
     }
     const updated = await seminarsRepository.update(seminar.id, { status: "completed" });
 
     const registrations = await seminarsRepository.listRegistrations(seminar.id);
+    for (const r of registrations.filter((reg) => reg.status === "attended")) {
+      await userClient.incrementMinutesListener(r.userId, seminar.durationMins);
+    }
+
     const participantUserIds = [seminar.hostUserId, ...registrations.map((r) => r.userId)];
     const enabledUserIds = await userClient.getAiNotesEnabledUserIds(participantUserIds);
     if (enabledUserIds.length > 0) {
@@ -300,8 +307,41 @@ export function buildApp(
       });
     }
 
-    request.log.info({ seminarId: seminar.id }, "seminar completed");
-    return reply.send(updated);
+    app.log.info({ seminarId: seminar.id }, "seminar completed");
+    return updated;
+  }
+
+  app.post<{ Params: { id: string } }>("/internal/seminars/:id/complete", async (request, reply) => {
+    const seminar = await seminarsRepository.findById(request.params.id);
+    if (!seminar) return reply.code(404).send({ error: "seminar not found" });
+    return reply.send(await completeSeminar(seminar));
+  });
+
+  // Run every minute by index.ts: seminars whose time is up are completed, and ones that have
+  // started go live. Each is handled on its own so one failure doesn't hold up the rest.
+  app.post("/internal/seminars/sweep", async (_request, reply) => {
+    const now = new Date(clock.now());
+    const summary = { started: 0, completed: 0, failed: 0 };
+    for (const seminar of await seminarsRepository.listDueToFinish(now)) {
+      try {
+        await completeSeminar(seminar);
+        summary.completed++;
+      } catch (err) {
+        summary.failed++;
+        app.log.error({ seminarId: seminar.id, err }, "seminar sweep: completing failed");
+      }
+    }
+    for (const seminar of await seminarsRepository.listDueToStart(now)) {
+      try {
+        await seminarsRepository.update(seminar.id, { status: "live" });
+        summary.started++;
+      } catch (err) {
+        summary.failed++;
+        app.log.error({ seminarId: seminar.id, err }, "seminar sweep: going live failed");
+      }
+    }
+    if (summary.started + summary.completed + summary.failed > 0) app.log.info(summary, "seminar sweep");
+    return reply.send(summary);
   });
 
   app.get("/admin/seminars", async (request, reply) => {
