@@ -5,6 +5,7 @@ export interface Eligibility {
 export interface UserClient {
   getEligibility(userId: string): Promise<Eligibility>;
   getAiNotesEnabledUserIds(userIds: string[]): Promise<string[]>;
+  incrementMinutesListener(userId: string, minutes: number): Promise<void>;
 }
 
 const REQUEST_TIMEOUT_MS = 2000;
@@ -60,10 +61,36 @@ export class HttpUserClient implements UserClient {
       clearTimeout(timeout);
     }
   }
+
+  // attending a seminar counts as listening time (it unlocks group discussions)
+  async incrementMinutesListener(userId: string, minutes: number): Promise<void> {
+    if (minutes <= 0) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const url = new URL(`/internal/users/${userId}/stats/increment-minutes-listener`, this.baseUrl);
+      await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Internal-Service-Token": this.internalToken },
+        body: JSON.stringify({ minutes: Math.round(minutes) }),
+        signal: controller.signal,
+      });
+    } catch {
+      // a missed credit shouldn't block completing the seminar
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 }
 
 // test-only
 export class FakeUserClient implements UserClient {
+  public minutesListenerCalls: { userId: string; minutes: number }[] = [];
+
+  async incrementMinutesListener(userId: string, minutes: number): Promise<void> {
+    this.minutesListenerCalls.push({ userId, minutes });
+  }
+
   public eligibilityByUser = new Map<string, Eligibility>();
   public aiNotesEnabledUserIds = new Set<string>();
 
