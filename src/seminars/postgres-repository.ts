@@ -148,4 +148,29 @@ export class PostgresSeminarsRepository implements SeminarsRepository {
     const { rows } = await this.pool.query("SELECT * FROM seminar_registrations WHERE seminar_id = $1", [seminarId]);
     return rows.map(rowToRegistration);
   }
+
+  async markAttended(seminarId: string, userId: string): Promise<void> {
+    await this.pool.query(
+      "UPDATE seminar_registrations SET status = 'attended' WHERE seminar_id = $1 AND user_id = $2",
+      [seminarId, userId],
+    );
+  }
+
+  async listDueToStart(now: Date): Promise<Seminar[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM seminars WHERE status = 'scheduled' AND scheduled_at <= $1
+         AND scheduled_at + duration_mins * interval '1 minute' > $1`,
+      [now.toISOString()],
+    );
+    return rows.map(rowToSeminar);
+  }
+
+  async listDueToFinish(now: Date): Promise<Seminar[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM seminars WHERE status IN ('scheduled', 'live')
+         AND scheduled_at + duration_mins * interval '1 minute' <= $1`,
+      [now.toISOString()],
+    );
+    return rows.map(rowToSeminar);
+  }
 }
