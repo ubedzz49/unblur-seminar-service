@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { FastifyInstance } from "fastify";
 import { buildApp } from "./app.js";
 import { InMemorySeminarsRepository } from "./seminars/repository.js";
@@ -8,6 +8,7 @@ import { FakeMeetingClient } from "./meetings/client.js";
 import { FakeNotificationClient } from "./notifications/client.js";
 import { FakeAiNotesClient } from "./ainotes/client.js";
 import { FakeAuditLogClient } from "./admin/audit-log-client.js";
+import { clock } from "./clock.js";
 
 const TOKEN = "test-internal-token";
 
@@ -218,6 +219,69 @@ describe("POST /internal/seminars/:id/complete", () => {
     expect(meetingClient.endCalls).toHaveLength(1);
     expect(aiNotesClient.calls).toHaveLength(1);
     expect(aiNotesClient.calls[0].participantUserIds).toContain("host-1");
+  });
+});
+
+describe("POST /internal/seminars/sweep", () => {
+  const realNow = clock.now;
+  afterEach(() => {
+    clock.now = realNow;
+  });
+
+  const sweep = (app: FastifyInstance) =>
+    app.inject({ method: "POST", url: "/internal/seminars/sweep", headers: { "x-internal-service-token": TOKEN } });
+
+  it("rejects without a valid internal token", async () => {
+    const { app } = build();
+    const res = await app.inject({ method: "POST", url: "/internal/seminars/sweep" });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("goes live at the start, then completes and credits only those who joined", async () => {
+    const { app, userClient, seminarsRepository, aiNotesClient } = build();
+    userClient.eligibilityByUser.set("host-1", { canHostSeminar: true });
+    userClient.aiNotesEnabledUserIds.add("attendee-1");
+    const startsAt = Date.now() + 3600_000;
+    const seminarId = (await createSeminar(app, "host-1", { scheduledAt: new Date(startsAt).toISOString(), durationMins: 45 })).json().id;
+    for (const u of ["attendee-1", "attendee-2"]) {
+      await app.inject({ method: "POST", url: `/seminars/${seminarId}/register`, headers: { "x-user-id": u } });
+    }
+
+    // nothing happens before the start
+    expect((await sweep(app)).json()).toEqual({ started: 0, completed: 0, failed: 0 });
+    expect((await seminarsRepository.findById(seminarId))?.status).toBe("scheduled");
+
+    clock.now = () => startsAt + 60_000;
+    expect((await sweep(app)).json().started).toBe(1);
+    expect((await seminarsRepository.findById(seminarId))?.status).toBe("live");
+
+    // only attendee-1 opens the call
+    await app.inject({ method: "GET", url: `/seminars/${seminarId}/join-url`, headers: { "x-user-id": "attendee-1" } });
+
+    clock.now = () => startsAt + 45 * 60_000;
+    expect((await sweep(app)).json().completed).toBe(1);
+    expect((await seminarsRepository.findById(seminarId))?.status).toBe("completed");
+    expect(userClient.minutesListenerCalls).toEqual([{ userId: "attendee-1", minutes: 45 }]);
+    expect(aiNotesClient.calls).toHaveLength(1);
+
+    // a second sweep doesn't credit again
+    expect((await sweep(app)).json()).toEqual({ started: 0, completed: 0, failed: 0 });
+    expect(userClient.minutesListenerCalls).toHaveLength(1);
+  });
+
+  it("completes a seminar even if ending the room fails", async () => {
+    const { app, userClient, meetingClient, seminarsRepository } = build();
+    userClient.eligibilityByUser.set("host-1", { canHostSeminar: true });
+    const startsAt = Date.now() + 3600_000;
+    const seminarId = (await createSeminar(app, "host-1", { scheduledAt: new Date(startsAt).toISOString() })).json().id;
+    await app.inject({ method: "GET", url: `/seminars/${seminarId}/join-url`, headers: { "x-user-id": "host-1" } });
+    meetingClient.endRoom = async () => {
+      throw new Error("provider down");
+    };
+
+    clock.now = () => startsAt + 61 * 60_000;
+    expect((await sweep(app)).json().completed).toBe(1);
+    expect((await seminarsRepository.findById(seminarId))?.status).toBe("completed");
   });
 });
 
